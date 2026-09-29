@@ -5,6 +5,7 @@ import {
   RECENT_FEED_GUARD_MS,
   DAILY_FEED_TARGET,
   NAME_MAX_LENGTH,
+  COMMENT_MAX_LENGTH,
   FEED_DAY_START_HOUR,
   HEATMAP_WEEKS,
   DEFAULT_PET_SLUG,
@@ -331,6 +332,45 @@ export function deleteAriaLabel(feed, now) {
 export function editAriaLabel(feed, now) {
   const name = feed.logged_by || 'Someone';
   return `Edit feed from ${formatFeedLabel(feed, now)}, by ${name}`;
+}
+
+// ---- v1.4: feed comments (contract.md §7.12) -------------------------------------------------
+
+/**
+ * Trim, collapse every internal whitespace run (including newlines) to one space, cut to
+ * COMMENT_MAX_LENGTH (UTF-16 units, so never longer than the DB's code-point limit). Empty → null
+ * (the caller then skips the network call). Same shape as
+ * `sanitizeName`; the DB's own check (`char_length(btrim(body)) between 1 and 280`) is the
+ * backstop. (contract.md §7.12)
+ * @param {string} input
+ * @returns {string|null}
+ */
+export function sanitizeComment(input) {
+  if (input == null) return null;
+  const collapsed = String(input).trim().replace(/\s+/g, ' ');
+  let cut = collapsed.slice(0, COMMENT_MAX_LENGTH);
+  // Never end on half an emoji: a lone high surrogate serializes to JSON that Postgres rejects.
+  if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1);
+  return cut.length === 0 ? null : cut;
+}
+
+/**
+ * The accessible label for a row's Comments control. Same "feed from {day and time}" wording and
+ * the same formatFeedLabel date handling as deleteAriaLabel/editAriaLabel (so history rows, whose
+ * visible text is time-only, still say which day), minus the ", by {name}" tail: this button is
+ * about the thread, and the count is the one thing a screen-reader user can't get from the
+ * aria-hidden badge. (design.md §7, v1.4)
+ *   0 comments: "Add a comment to feed from Today, 7:42 AM"
+ *   otherwise:  "Comments on feed from Today, 7:42 AM, 2 comments" ("1 comment" for one)
+ * @param {{created_at: string}} feed
+ * @param {Date} now
+ * @param {number} count - live comments on the feed
+ * @returns {string}
+ */
+export function commentsAriaLabel(feed, now, count) {
+  const label = formatFeedLabel(feed, now);
+  if (!count) return `Add a comment to feed from ${label}`;
+  return `Comments on feed from ${label}, ${count} ${count === 1 ? 'comment' : 'comments'}`;
 }
 
 // ---- v1.2: editing a feed's time (contract.md §7.11) -----------------------------------------

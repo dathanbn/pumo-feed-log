@@ -229,8 +229,10 @@ async function editFeedTime(feed, newIso) {
   const now = new Date();
   const wasToday = isFeedToday(feed, now);
   const isNowToday = isFeedToday(result, now);
+  // v1.4: the PATCH response is a bare feed row (no embedded comments), so carry the existing
+  // feed's comments over rather than letting the edit silently wipe its badge.
   state.recent = state.recent
-    .map((f) => (f.id === result.id ? result : f))
+    .map((f) => (f.id === result.id ? { ...result, comments: f.comments || [] } : f))
     .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
   if (wasToday && !isNowToday) state.todayCount = Math.max(0, state.todayCount - 1);
   else if (!wasToday && isNowToday) state.todayCount += 1;
@@ -246,6 +248,37 @@ async function editFeedTime(feed, newIso) {
   focusEditButtonAfterSave(state.recent.findIndex((f) => f.id === result.id));
   // Background sync only — see deleteFeed's own note above; the same reconciliation pattern.
   refresh({ background: true }).catch(() => {});
+  return result;
+}
+
+/**
+ * Posts a comment on a feed (v1.4, contract.md §6.I) and mirrors it into local state so a later
+ * local re-render (another row's delete/edit) still shows it. Deliberately does NOT re-render or
+ * refresh: the row owns its own thread view (design.md §3.6c) and a re-render would tear it down.
+ * @param {string} feedId
+ * @param {{id: string, body: string, author: string|null}} comment
+ */
+async function addFeedComment(feedId, comment) {
+  const saved = await api.addComment({ id: comment.id, feedId, body: comment.body, author: comment.author });
+  resetFailure();
+  const target = state.recent.find((f) => f.id === feedId);
+  if (target && !(target.comments || []).some((c) => c.id === saved.id)) {
+    target.comments = [...(target.comments || []), saved];
+  }
+  return saved;
+}
+
+/**
+ * Soft-deletes a comment (v1.4, contract.md §6.J) and drops it from local state. Same
+ * no-re-render rule as addFeedComment. `alreadyDeleted` is a success here too.
+ * @param {string} commentId
+ */
+async function deleteFeedComment(commentId) {
+  const result = await api.softDeleteComment(commentId);
+  resetFailure();
+  for (const f of state.recent) {
+    if (f.comments) f.comments = f.comments.filter((c) => c.id !== commentId);
+  }
   return result;
 }
 
@@ -265,6 +298,9 @@ function renderRecentList(now) {
       getConsequence: () => deleteConsequence(feed, state.recent, state.todayCount, new Date()),
       onConfirmDelete: (id) => deleteFeed(id),
       onConfirmEdit: (id, newIso) => editFeedTime(feed, newIso),
+      onAddComment: addFeedComment,
+      onDeleteComment: deleteFeedComment,
+      getAuthor: () => storage.getName(),
     });
     recentListEl.appendChild(element);
   }

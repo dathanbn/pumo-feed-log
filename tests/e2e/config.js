@@ -31,6 +31,8 @@ const CHROMIUM_EXECUTABLE_PATH =
 // exist yet). These values are copied from contract.md and must be kept in sync with it
 // by hand; a mismatch here is itself something worth flagging in the report.
 //
+// v1.4 addition: COMMENT_MAX_LENGTH.
+//
 // v1.1 additions (contract.md §7.1): FEED_DAY_START_HOUR, HEATMAP_WEEKS, DEFAULT_PET_SLUG.
 // DAY_BOUNDARY itself changed value from 'local-midnight' to 'feed-day-3am' — it's a
 // documentation-only constant (not used in any comparison), so it isn't mirrored here, but
@@ -54,6 +56,7 @@ const CONSTANTS = Object.freeze({
   PAUSED_HINT_AFTER_FAILURES: 2,
   HEATMAP_WEEKS: 5, // v1.1: weeks of calendar shown on history.html's heatmap (spec.md F18)
   DEFAULT_PET_SLUG: 'pumo', // v1.1: home pet when the URL names no pet, or an unknown one
+  COMMENT_MAX_LENGTH: 280, // v1.4: max feed comment length (contract.md §7.1; matches feed_comments.body's DB check)
   STORAGE_KEYS: Object.freeze({
     loggerName: 'pumo.loggerName',
     namePromptDone: 'pumo.namePromptDone',

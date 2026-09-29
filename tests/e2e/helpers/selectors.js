@@ -334,6 +334,40 @@ function csvExportFailedText(page) {
   return page.getByText("Couldn't prepare the download.");
 }
 
+// ---------------------------------------------------------------------------------------------
+// v1.4: Row comment thread (design.md §3.6c, contract.md §6.I/§6.J/§7.12, frontend/js/ui.js)
+// ---------------------------------------------------------------------------------------------
+
+// Row Comments (icon) button: design.md §7 exact aria-label patterns (frontend/js/logic.js
+// commentsAriaLabel): `Add a comment to feed from {day and time}` with no comments, else
+// `Comments on feed from {day and time}, {n} comment(s)`.
+function rowCommentButton(page) {
+  return page.getByRole('button', { name: /^(Add a comment to|Comments on) feed from .+/ });
+}
+// The thread view that replaces an open row (there is only ever one, AC-22.4).
+function commentThread(page) {
+  return page.locator('.row--thread');
+}
+// The composer's <input>, found by its visually-hidden <label>. exact: true because a closed
+// row's Comments button aria-label ("Add a comment to feed from ...") also contains the phrase.
+function commentInput(scope) {
+  return scope.getByLabel('Add a comment', { exact: true });
+}
+function commentPostButton(scope) {
+  return scope.getByRole('button', { name: 'Post', exact: true });
+}
+function commentCloseButton(scope) {
+  return scope.getByRole('button', { name: 'Close', exact: true });
+}
+// One comment's small x button: aria-label `Delete {author or Someone}'s comment`.
+function commentDeleteButton(scope, author) {
+  const name = author ? `Delete ${author}'s comment` : /^Delete .+'s comment$/;
+  return scope.getByRole('button', { name, exact: typeof name === 'string' });
+}
+function commentItems(scope) {
+  return scope.locator('.thread__item');
+}
+
 module.exports = {
   LOG_BUTTON_NAME_RE,
   logButton,
@@ -396,5 +430,12 @@ module.exports = {
   editFutureRejectedText,
   editFailedText,
   editRetryButton,
-  editDeletedText,
+  editDeletedText,  // v1.4
+  rowCommentButton,
+  commentThread,
+  commentInput,
+  commentPostButton,
+  commentCloseButton,
+  commentDeleteButton,
+  commentItems,
 };

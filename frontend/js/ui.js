@@ -2,8 +2,18 @@
 // feed-row component with inline delete confirmation, and error panels/banners.
 // Never assigns feed or name data through innerHTML — always textContent. (architecture.md §4)
 
-import { FOCUS_REFRESH_DEBOUNCE_MS } from './constants.js';
-import { formatTime, formatFeedLabel, deleteAriaLabel, editAriaLabel, pathForPet, computeEditedTimestamp } from './logic.js';
+import { FOCUS_REFRESH_DEBOUNCE_MS, COMMENT_MAX_LENGTH } from './constants.js';
+import {
+  formatTime,
+  formatFeedLabel,
+  deleteAriaLabel,
+  editAriaLabel,
+  commentsAriaLabel,
+  sanitizeComment,
+  newFeedId,
+  pathForPet,
+  computeEditedTimestamp,
+} from './logic.js';
 
 // ---- Icons -----------------------------------------------------------------
 // Static, trusted, hand-written SVG markup only. Never combined with feed or user data.
@@ -13,6 +23,10 @@ const ICONS = {
   // v1.2: the row's Edit control, next to trash — same viewBox/stroke conventions as trash above.
   pencil:
     '<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l1-4.5L15.5 5l3.5 3.5L8.5 19 4 20z"/><path d="M13.5 6.5l3.5 3.5"/></svg>',
+  // v1.4: the row's Comments control (a speech bubble), left of pencil and trash — same
+  // viewBox/stroke conventions as trash above.
+  comment:
+    '<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H11l-4.5 3.5V16H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/></svg>',
   // v1.2: the restyled CSV button's download-arrow icon (design.md §4.2) — same viewBox/stroke
   // conventions as trash above, sized down to sit inline with the button's short "CSV" label.
   download:
@@ -137,7 +151,7 @@ export function onFocusRefresh(cb) {
 
 // ---- Shared feed row, with inline delete confirmation (design.md §3.6) ---------------------
 
-/** Tracks the single row allowed to be confirming/editing at a time (AC-10.5, AC-21.2). */
+/** Tracks the single row allowed to be confirming/editing/commenting at a time (AC-10.5, AC-21.2, AC-22.4). */
 let openRowController = null;
 
 /**
@@ -150,11 +164,13 @@ function timeInputValue(date) {
 }
 
 /**
- * Builds a <li> feed row with inline Edit and Delete controls, each with their own inline
- * confirmation/editor flow (design.md §3.6, §3.6b) sharing the single "one open row at a time"
- * controller (AC-10.5, AC-21.2).
+ * Builds a <li> feed row with inline Comments, Edit and Delete controls, each with their own
+ * inline confirmation/editor/thread flow (design.md §3.6, §3.6b, §3.6c) sharing the single "one
+ * open row at a time" controller (AC-10.5, AC-21.2, AC-22.4).
  * @param {object} opts
- * @param {{id: string, created_at: string, logged_by: string|null}} opts.feed
+ * @param {{id: string, created_at: string, logged_by: string|null, comments?: Array<{id: string, body: string, author: string|null, created_at: string}>}} opts.feed
+ *   - `comments` may be missing (a feed logged client-side hasn't been fetched with its embed);
+ *   that always means "no comments"
  * @param {Date} opts.now - for label formatting
  * @param {boolean} opts.timeOnly - true on history (day is in the section heading already)
  * @param {() => string} opts.getConsequence - computes the delete-confirmation sentence on open
@@ -166,22 +182,55 @@ function timeInputValue(date) {
  *   component doesn't need to do anything further; on `{alreadyDeleted: true}` the caller does
  *   NOT re-render synchronously (so the row's own "This feed was deleted." message is actually
  *   visible for a beat) and this component shows that message locally instead.
+ * @param {(feedId: string, comment: {id: string, body: string, author: string|null}) => Promise<{id: string, body: string, author: string|null, created_at: string}>} [opts.onAddComment]
+ *   - v1.4: posts a comment (contract.md §6.I) and resolves with the stored row. Must NOT
+ *   re-render the list: the row owns its own local `comments` array and updates itself. Without
+ *   it (and `onDeleteComment`) the row simply has no Comments button.
+ * @param {(commentId: string) => Promise<{alreadyDeleted: boolean}>} [opts.onDeleteComment]
+ *   - v1.4: soft-deletes a comment (contract.md §6.J). Same no-re-render rule; either outcome
+ *   removes the comment locally.
+ * @param {() => string|null} [opts.getAuthor] - v1.4: the current logger name (storage.getName),
+ *   passed in so this module never touches storage (architecture.md §4). Null shows "Someone".
  * @returns {{ element: HTMLLIElement, closeConfirm: () => void }}
  */
-export function createFeedRow({ feed, now, timeOnly, getConsequence, onConfirmDelete, onConfirmEdit }) {
+export function createFeedRow({
+  feed,
+  now,
+  timeOnly,
+  getConsequence,
+  onConfirmDelete,
+  onConfirmEdit,
+  onAddComment,
+  onDeleteComment,
+  getAuthor,
+}) {
   const li = document.createElement('li');
   li.className = 'row';
 
-  /** @type {'normal'|'confirming'|'deleting'|'failed'|'editing'|'saving-edit'|'edit-failed'|'edit-deleted'} */
+  /**
+   * v1.4 adds the thread family: 'thread' | 'posting' | 'post-failed' and the per-comment delete
+   * states 'confirm-delete-comment' | 'deleting-comment' | 'delete-comment-failed'.
+   * @type {'normal'|'confirming'|'deleting'|'failed'|'editing'|'saving-edit'|'edit-failed'|'edit-deleted'|'thread'|'posting'|'post-failed'|'confirm-delete-comment'|'deleting-comment'|'delete-comment-failed'}
+   */
   let state = 'normal';
   let editValue = ''; // the time input's current value, set fresh on open and kept across re-renders
   let editFutureRejected = false; // whether to show "Can't set a future time." above the buttons
   let pendingIso = null; // the last validated candidate iso, resent by Retry after a save failure
 
+  // v1.4. The row's own live comments (a missing `feed.comments` is []), so the badge is right
+  // when the thread closes without the caller re-rendering the list.
+  let comments = (feed.comments || []).slice();
+  let draft = ''; // the composer's text, kept across the thread's own re-renders
+  let pendingComment = null; // {id, body, author} of the in-flight/failed post; Retry reuses its id
+  let commentTargetId = null; // the comment a per-comment delete state is about
+
   const controller = {
     close() {
       if (state !== 'normal') {
         state = 'normal';
+        draft = '';
+        pendingComment = null;
+        commentTargetId = null;
         render();
       }
     },
@@ -292,6 +341,130 @@ export function createFeedRow({ feed, now, timeOnly, getConsequence, onConfirmDe
     trySaveEdit();
   }
 
+  // ---- Comments thread (design.md §3.6c, v1.4) ------------------------------------------------
+  const THREAD_STATES = [
+    'thread',
+    'posting',
+    'post-failed',
+    'confirm-delete-comment',
+    'deleting-comment',
+    'delete-comment-failed',
+  ];
+
+  function focusInput() {
+    const input = li.querySelector('.thread__input');
+    if (input) input.focus();
+  }
+
+  function openThread() {
+    if (openRowController && openRowController !== controller) {
+      openRowController.close();
+    }
+    openRowController = controller;
+    state = 'thread';
+    draft = '';
+    pendingComment = null;
+    commentTargetId = null;
+    render();
+    focusInput();
+  }
+
+  function closeThread() {
+    state = 'normal';
+    draft = '';
+    pendingComment = null;
+    commentTargetId = null;
+    if (openRowController === controller) openRowController = null;
+    render();
+    const btn = li.querySelector('.row__comment');
+    if (btn) btn.focus();
+  }
+
+  /** Sends `pendingComment`. Retry calls this again with the SAME pendingComment, so the same id. */
+  async function tryPost() {
+    state = 'posting';
+    render();
+    try {
+      const saved = await onAddComment(feed.id, pendingComment);
+      if (saved && !comments.some((c) => c.id === saved.id)) comments.push(saved);
+      if (state === 'posting') {
+        state = 'thread';
+        draft = '';
+        pendingComment = null;
+        render();
+        focusInput();
+        announce('Comment added.');
+      } else if (state === 'normal') {
+        render(); // the thread was closed mid-request (another row opened): just refresh the badge
+      }
+    } catch {
+      if (state === 'posting') {
+        state = 'post-failed';
+        render();
+      }
+    }
+  }
+
+  function post() {
+    if (state !== 'thread' && state !== 'confirm-delete-comment' && state !== 'delete-comment-failed') return;
+    const input = li.querySelector('.thread__input');
+    if (input) draft = input.value;
+    const body = sanitizeComment(draft);
+    if (body === null) return; // nothing to post: no network call
+    commentTargetId = null;
+    pendingComment = { id: newFeedId(), body, author: (getAuthor && getAuthor()) || null };
+    tryPost();
+  }
+
+  function cancelPost() {
+    state = 'thread';
+    pendingComment = null;
+    render();
+    focusInput();
+  }
+
+  function askDeleteComment(id) {
+    state = 'confirm-delete-comment';
+    commentTargetId = id;
+    render();
+    const cancelBtn = li.querySelector('.thread__item--confirm .btn--outline');
+    if (cancelBtn) cancelBtn.focus();
+  }
+
+  function cancelDeleteComment() {
+    const id = commentTargetId;
+    state = 'thread';
+    commentTargetId = null;
+    render();
+    const btn = Array.from(li.querySelectorAll('.thread__delete')).find((b) => b.dataset.commentId === id);
+    if (btn) btn.focus();
+  }
+
+  async function confirmDeleteComment() {
+    const id = commentTargetId;
+    state = 'deleting-comment';
+    render();
+    try {
+      // Either outcome ({alreadyDeleted: true} included) means the comment is gone: drop it here.
+      await onDeleteComment(id);
+      comments = comments.filter((c) => c.id !== id);
+      if (state === 'deleting-comment') {
+        state = 'thread';
+        commentTargetId = null;
+        render();
+        focusInput();
+        announce('Comment deleted.');
+      } else if (state === 'normal') {
+        render();
+      }
+    } catch {
+      if (state === 'deleting-comment') {
+        state = 'delete-comment-failed';
+        render();
+      }
+    }
+  }
+
   function onKeydown(e) {
     if (e.key !== 'Escape') return;
     if (state === 'confirming' || state === 'failed') {
@@ -300,12 +473,204 @@ export function createFeedRow({ feed, now, timeOnly, getConsequence, onConfirmDe
     } else if (state === 'editing' || state === 'edit-failed') {
       e.preventDefault();
       cancelEdit();
+    } else if (state === 'thread') {
+      e.preventDefault();
+      closeThread();
+    } else if (state === 'post-failed') {
+      e.preventDefault();
+      cancelPost();
+    } else if (state === 'confirm-delete-comment' || state === 'delete-comment-failed') {
+      e.preventDefault();
+      cancelDeleteComment();
     }
+  }
+
+  /** The thread view for every state in THREAD_STATES (design.md §3.6c). */
+  function renderThread() {
+    li.classList.add('row--thread');
+    const busy = state === 'posting' || state === 'deleting-comment';
+
+    const headingId = `thread-heading-${feed.id}`;
+    const heading = document.createElement('p');
+    heading.className = 'row__edit-label';
+    heading.id = headingId;
+    // Names the feed: the thread replaces the row, so without this nothing on screen says which
+    // feed these comments belong to (the neighbouring rows are still showing).
+    heading.textContent = `Comments on ${formatFeedLabel(feed, now)}`;
+    li.appendChild(heading);
+
+    if (comments.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'thread__empty';
+      empty.textContent = 'No comments yet.';
+      li.appendChild(empty);
+    } else {
+      const list = document.createElement('ul');
+      list.className = 'thread__list';
+      list.setAttribute('aria-labelledby', headingId);
+      for (const comment of comments) list.appendChild(renderCommentItem(comment));
+      li.appendChild(list);
+    }
+
+    const inputId = `thread-input-${feed.id}`;
+    const label = document.createElement('label');
+    label.className = 'visually-hidden';
+    label.setAttribute('for', inputId);
+    label.textContent = 'Add a comment';
+    li.appendChild(label);
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.id = inputId;
+    input.className = 'row__edit-input thread__input';
+    input.maxLength = COMMENT_MAX_LENGTH;
+    input.placeholder = 'Add a comment';
+    input.autocomplete = 'off';
+    input.enterKeyHint = 'send';
+    input.value = draft;
+    input.disabled = state === 'posting' || state === 'post-failed' || state === 'deleting-comment';
+    input.addEventListener('input', () => {
+      draft = input.value;
+    });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        post();
+      }
+    });
+    li.appendChild(input);
+
+    if (state === 'posting') {
+      const status = document.createElement('p');
+      status.className = 'thread__status';
+      status.textContent = 'Posting…';
+      li.appendChild(status);
+      return;
+    }
+
+    if (state === 'post-failed') {
+      const err = document.createElement('p');
+      err.className = 'row__confirm-text row__confirm-text--warn';
+      err.textContent = "Couldn't post.";
+      li.appendChild(err);
+
+      const buttons = document.createElement('div');
+      buttons.className = 'row__confirm-buttons';
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'btn btn--warn-outline';
+      retryBtn.textContent = 'Retry';
+      retryBtn.addEventListener('click', tryPost);
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'btn btn--outline';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.addEventListener('click', cancelPost);
+      buttons.append(retryBtn, cancelBtn);
+      li.appendChild(buttons);
+      return;
+    }
+
+    const buttons = document.createElement('div');
+    buttons.className = 'row__confirm-buttons';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'btn btn--outline';
+    closeBtn.textContent = 'Close';
+    closeBtn.disabled = busy;
+    closeBtn.addEventListener('click', closeThread);
+    const postBtn = document.createElement('button');
+    postBtn.type = 'button';
+    postBtn.className = 'btn btn--accent';
+    postBtn.textContent = 'Post';
+    postBtn.disabled = busy;
+    postBtn.addEventListener('click', post);
+    buttons.append(closeBtn, postBtn);
+    li.appendChild(buttons);
+  }
+
+  /** One comment in the thread; the targeted one turns into its own inline delete confirm. */
+  function renderCommentItem(comment) {
+    const item = document.createElement('li');
+    item.className = 'thread__item';
+    const author = comment.author || 'Someone';
+
+    const main = document.createElement('div');
+    main.className = 'thread__main';
+    const body = document.createElement('p');
+    body.className = 'thread__body';
+    body.textContent = comment.body;
+    const meta = document.createElement('p');
+    meta.className = 'thread__meta';
+    const timeEl = document.createElement('time');
+    timeEl.dateTime = comment.created_at;
+    timeEl.textContent = formatFeedLabel(comment, now);
+    meta.append(`${author} · `, timeEl);
+    main.append(body, meta);
+
+    if (comment.id !== commentTargetId || state === 'thread' || state === 'posting' || state === 'post-failed') {
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'thread__delete';
+      del.dataset.commentId = comment.id;
+      del.setAttribute('aria-label', `Delete ${author}'s comment`);
+      del.textContent = '×';
+      del.disabled = state === 'deleting-comment' || state === 'posting';
+      del.addEventListener('click', () => askDeleteComment(comment.id));
+      item.append(main, del);
+      return item;
+    }
+
+    item.classList.add('thread__item--confirm');
+    item.appendChild(main);
+
+    const text = document.createElement('p');
+    text.className = 'row__confirm-text';
+    if (state === 'delete-comment-failed') {
+      text.classList.add('row__confirm-text--warn');
+      text.textContent = "Couldn't delete.";
+    } else {
+      text.textContent = 'Delete this comment?';
+    }
+    item.appendChild(text);
+
+    if (state === 'deleting-comment') {
+      const status = document.createElement('p');
+      status.className = 'row__deleting';
+      status.textContent = 'Deleting…';
+      item.appendChild(status);
+      return item;
+    }
+
+    const buttons = document.createElement('div');
+    buttons.className = 'row__confirm-buttons';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'btn btn--outline';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.addEventListener('click', cancelDeleteComment);
+    if (state === 'delete-comment-failed') {
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'btn btn--warn-outline';
+      retryBtn.textContent = 'Retry';
+      retryBtn.addEventListener('click', confirmDeleteComment);
+      buttons.append(retryBtn, cancelBtn);
+    } else {
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.className = 'btn btn--warn';
+      deleteBtn.textContent = 'Delete';
+      deleteBtn.addEventListener('click', confirmDeleteComment);
+      buttons.append(cancelBtn, deleteBtn);
+    }
+    item.appendChild(buttons);
+    return item;
   }
 
   function render() {
     li.textContent = '';
-    li.classList.remove('row--confirm', 'row--edit-open');
+    li.classList.remove('row--confirm', 'row--edit-open', 'row--thread');
     // D6: marks this row as "actively open" so a caller's background refresh (home.js/
     // history.js) can tell not to rebuild the list out from under an in-progress interaction.
     // Deliberately excludes 'edit-deleted' — that terminal message is meant to be safely
@@ -336,6 +701,26 @@ export function createFeedRow({ feed, now, timeOnly, getConsequence, onConfirmDe
       const actions = document.createElement('div');
       actions.className = 'row__actions';
 
+      // v1.4: Comments sits LEFT of Edit and Delete. The count badge is the only at-rest
+      // indicator (no extra row line: the 375x553 budget, AC-2.3a); the count itself is in the
+      // aria-label, so the badge is aria-hidden.
+      if (onAddComment && onDeleteComment) {
+        const commentBtn = document.createElement('button');
+        commentBtn.type = 'button';
+        commentBtn.className = 'row__comment';
+        commentBtn.setAttribute('aria-label', commentsAriaLabel(feed, now, comments.length));
+        commentBtn.appendChild(icon('comment'));
+        if (comments.length > 0) {
+          const badge = document.createElement('span');
+          badge.className = 'row__badge';
+          badge.setAttribute('aria-hidden', 'true');
+          badge.textContent = comments.length > 9 ? '9+' : String(comments.length);
+          commentBtn.appendChild(badge);
+        }
+        commentBtn.addEventListener('click', openThread);
+        actions.appendChild(commentBtn);
+      }
+
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
       editBtn.className = 'row__edit';
@@ -352,6 +737,11 @@ export function createFeedRow({ feed, now, timeOnly, getConsequence, onConfirmDe
 
       actions.append(editBtn, deleteBtn);
       li.append(info, actions);
+      return;
+    }
+
+    if (THREAD_STATES.includes(state)) {
+      renderThread();
       return;
     }
 

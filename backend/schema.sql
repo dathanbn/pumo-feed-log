@@ -90,3 +90,36 @@ create policy feeds_anon_update on public.feeds for update to anon using (true) 
 -- Deliberately no DELETE policy.
 
 create index if not exists feeds_pet_id_created_at_idx on public.feeds (pet_id, created_at desc);
+
+-- ---- feed_comments (v1.4) ------------------------------------------------------
+-- Short comment threads on a feed. Additive only; nothing above changes.
+create table if not exists public.feed_comments (
+  id          uuid        primary key default gen_random_uuid(),
+  feed_id     uuid        not null references public.feeds(id),
+  body        text        not null check (char_length(btrim(body)) between 1 and 280),
+  author      text        null check (author is null or char_length(author) <= 20),
+  created_at  timestamptz not null default now(),
+  deleted_at  timestamptz null
+);
+
+comment on table public.feed_comments is
+  'Pumo Feed Log (v1.4). Comments on a feed. Append-only from the client; soft delete only (deleted_at not null means deleted).';
+
+alter table public.feed_comments enable row level security;
+revoke all on table public.feed_comments from anon, authenticated;
+grant usage on schema public to anon;
+grant select on table public.feed_comments to anon;
+grant insert (id, feed_id, body, author) on table public.feed_comments to anon; -- created_at is always the server's now()
+grant update (deleted_at) on table public.feed_comments to anon;                -- soft delete only; body/author never editable
+-- Deliberately no DELETE grant.
+
+drop policy if exists feed_comments_anon_select on public.feed_comments;
+create policy feed_comments_anon_select on public.feed_comments for select to anon using (true);
+
+drop policy if exists feed_comments_anon_insert on public.feed_comments;
+create policy feed_comments_anon_insert on public.feed_comments for insert to anon with check (true);
+
+drop policy if exists feed_comments_anon_update on public.feed_comments;
+create policy feed_comments_anon_update on public.feed_comments for update to anon using (true) with check (true);
+
+create index if not exists feed_comments_feed_id_created_at_idx on public.feed_comments (feed_id, created_at);

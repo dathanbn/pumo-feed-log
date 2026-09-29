@@ -88,13 +88,13 @@ If a color changes during a future build, re-measure it — these are the last-m
 │                                     │
 │ RECENT                              │  small caps label, muted
 │ ┌─────────────────────────────────┐ │
-│ │ Today, 7:42 AM         [✏️][🗑] │ │  row: 56px min height
+│ │ Today, 7:42 AM      [💬²][✏️][🗑] │ │  row: 56px min height
 │ │ by Sam                          │ │  line 1 --text 17px semibold
 │ ├─────────────────────────────────┤ │  line 2 --muted 15px
-│ │ Today, 3:10 AM         [✏️][🗑] │ │  edit + delete: two 44x44 icon
-│ │ by Alex                         │ │  buttons, right, 4px apart (§3.6b, v1.2)
+│ │ Today, 3:10 AM      [💬][✏️][🗑] │ │  comment + edit + delete: three 44x44 icon
+│ │ by Alex                         │ │  buttons, right, 4px apart (§3.6b v1.2, §3.6c v1.4)
 │ ├─────────────────────────────────┤ │
-│ │ Yesterday, 9:55 PM     [✏️][🗑] │ │
+│ │ Yesterday, 9:55 PM  [💬][✏️][🗑] │ │
 │ │ by Someone                      │ │
 │ └─────────────────────────────────┘ │
 │                                     │
@@ -154,6 +154,19 @@ Labels can wrap to two lines, and the button grows to fit. Text is never truncat
 - **Save fails on the network:** "Couldn't save." in `--warn-text`, with **Retry** and **Cancel**, mirroring §3.6's delete-failure state exactly.
 - **The target feed was deleted (by any phone) before Save reached the server:** the row shows "This feed was deleted." and the list refreshes, dropping the row — same shape as Delete's already-deleted case, just worded for edit.
 - Editing only ever changes the time-of-day; the date shown alongside it (in the row's heading/label, e.g. "Today" or the day-group heading on history) never changes as a result of an edit (contract.md §7.11).
+
+### 3.6c Comments (inline, replaces the row) — v1.4, new
+A feed can carry a short thread of household banter ("ate half", "he lied, I already fed him"). Anyone can add a comment, anyone can delete one, nobody can edit one.
+- **The button.** A 💬 speech-bubble icon button (44×44, `--ink-soft` icon like Edit and Delete) sits immediately to the left of Edit, 4 px between neighbors, so a row reads comment, edit, delete. When the feed has one or more live comments, a small count badge sits on the icon's top-right corner: `--accent` fill, `--ink` text, "9+" past nine. **The badge is the only at-rest indicator.** Rows get no extra line and no preview text, so the 56 px row floor and the 375×553 budget (AC-2.3a) are untouched. The count is in the button's accessible name; the badge itself is `aria-hidden`.
+- **Opening it.** Tapping the button replaces the row with the thread, inline (row grows, same "replaces the row" pattern as §3.6 and §3.6b, never a popup). It joins the single "one open row at a time" rule (AC-10.5): opening it closes any other row's open Edit, Delete confirmation or thread first, and opening any of those closes an open thread. While it's open the row is marked `data-row-open`, so a background refresh doesn't rebuild the list under it. Focus moves to the input.
+- **Contents, top to bottom** (neutral `--surface-100` row like §3.6b; only a comment's own delete confirm borrows `--danger-bg`):
+  1. A small heading naming the feed, "Comments on Today, 7:42 AM" (same style as §3.6b's "Edit time" label; the thread replaces the row, so this is the only thing saying which feed it belongs to).
+  2. The comments, oldest first. Each is its body in `--ink`, then a caption "{author or Someone} · {time}" in `--ink-soft` (the time is `formatFeedLabel`, so a comment left the next day still says which day), and a small × delete button (visible glyph, at least 44×44 hit area, accessible name "Delete {author or Someone}'s comment"). With none: "No comments yet." in `--ink-soft`.
+  3. A single-line text input (`maxlength` 280, placeholder "Add a comment", a visually hidden `<label>` "Add a comment"), styled exactly like §3.6b's time input (same border and fill tokens, so the same 3:1 boundary contrast).
+  4. **Close** (outlined) and **Post** (`--accent` fill), each at least 44 px tall with 10 px between them.
+- **Posting.** Post, or Enter in the input, sends `sanitizeComment(text)` (contract.md §7.12) with the phone's saved name as the author (none reads "Someone"). Empty or whitespace-only text is ignored, no network call. While in flight the input is disabled and "Posting…" replaces the buttons. **On success** the returned comment is appended, the input clears and takes focus, the thread stays open, and "Comment added." is announced. **On failure**: "Couldn't post." in `--danger` (bold) with **Retry** and **Cancel**, typed text kept; Retry reuses the same comment id (so a lost response can never double-post, contract.md §6.I); Cancel drops the attempt and returns to the thread with the text still in the input.
+- **Deleting a comment.** Tapping × turns just that comment into an inline confirm on `--danger-bg`: its text, "Delete this comment?", then **Cancel** (focused) and **Delete** (`--danger` fill). "Deleting…" replaces the buttons while in flight. On success (including "already deleted by someone else") the comment disappears, focus returns to the input, and "Comment deleted." is announced. On failure: "Couldn't delete." with **Retry** and **Cancel**, inline on that comment.
+- **Closing.** **Close**, or Escape, returns the row to normal and focuses the Comments button. Escape is layered: inside a comment's delete confirm (or after a failed post) it only backs out of that, and a second Escape closes the thread. The row keeps its own local comment list, so the badge is already right when the thread closes: neither posting nor deleting a comment re-renders or refetches the list.
 
 ### 3.7 Name card (first visit on a phone only)
 - `--surface` card below the history link.
@@ -227,6 +240,14 @@ Labels can wrap to two lines, and the button grows to fit. Text is never truncat
 | Edit in flight / failed (v1.2) | Saving… / Couldn't save. · Retry · Cancel |
 | Edit, future time rejected (v1.2) | Can't set a future time. |
 | Edit, target already deleted (v1.2) | This feed was deleted. |
+| Row comments, accessible label (v1.4) | Add a comment to feed from {day and time} (no comments) / Comments on feed from {day and time}, {n} comment(s) |
+| Comments thread (v1.4) | Comments on {day and time} · {body} · {author or Someone} · {time} · Add a comment · Close · Post |
+| Comments, empty (v1.4) | No comments yet. |
+| Comment delete, accessible label (v1.4) | Delete {author or Someone}'s comment |
+| Comment delete confirm (v1.4) | Delete this comment? · Cancel · Delete |
+| Comment delete in flight / failed (v1.4) | Deleting… / Couldn't delete. · Retry · Cancel |
+| Comment post in flight / failed (v1.4) | Posting… / Couldn't post. · Retry · Cancel |
+| Comment announcements (v1.4) | Comment added. / Comment deleted. |
 | Undo notice | Logged {time} · Undo → Undoing… → Feed removed |
 | Undo failed | Couldn't undo · Retry · Dismiss |
 | History link | Full history |
@@ -273,11 +294,13 @@ Labels can wrap to two lines, and the button grows to fit. Text is never truncat
 
 ## 7. Accessibility baseline
 
-- **Tap targets.** The primary button is full width and at least 64 px tall. Every other control (row Delete, row Edit (v1.2), Undo, Retry, Cancel, Dismiss, links, Save, Skip, the compact CSV button (v1.2)) is at least 44×44 CSS px, using padding where needed, with at least 8 px between neighbors (4 px is the documented exception between Edit and Delete, §3.1/§3.6b — still comfortably separable, matching the row's own tight horizontal budget, AC-2.3a).
+- **Tap targets.** The primary button is full width and at least 64 px tall. Every other control (row Delete, row Edit (v1.2), row Comments and each comment's × (v1.4), the comment input, Post, Close, Undo, Retry, Cancel, Dismiss, links, Save, Skip, the compact CSV button (v1.2)) is at least 44×44 CSS px, using padding where needed, with at least 8 px between neighbors (4 px is the documented exception between Edit and Delete, §3.1/§3.6b — still comfortably separable, matching the row's own tight horizontal budget, AC-2.3a).
 - **Contrast.** It follows the §2 table: text at least 4.5:1, large text and UI boundaries at least 3:1, verified in both schemes. Warning states always pair color with text (the armed label, "daily limit reached", "Not saved") and, where noted, an icon.
 - **Screen-reader labels for icon-only elements.**
   - Row Delete: `aria-label="Delete feed from Today, 7:42 AM, by Sam"`.
   - Row Edit (v1.2): `aria-label="Edit feed from Today, 7:42 AM, by Sam"`, same pattern as Delete's.
+  - Row Comments (v1.4): `aria-label="Comments on feed from Today, 7:42 AM, 2 comments"` ("1 comment" for one), or `"Add a comment to feed from Today, 7:42 AM"` with none. Same "feed from {day and time}" wording as Delete and Edit; the count badge is `aria-hidden` because the count is already here.
+  - Comment ×: `aria-label="Delete Sam's comment"` ("Someone's" when there is no author).
   - CSV button (v1.2, icon-only since v1.3): `aria-label="Download {pet name}'s feed history as CSV"` — unchanged wording from v1.1. Genuinely icon-only as of v1.3 (no visible text at all), so this is now its sole accessible name, not just the larger share of it.
   - Dismiss ✕: `aria-label="Dismiss"`.
   - The warning icon, check icon and spinner are `aria-hidden="true"`.
@@ -290,10 +313,11 @@ Labels can wrap to two lines, and the button grows to fit. Text is never truncat
   - "Feed removed"
   - "Feed deleted"
   - "Feed time updated" (v1.2, after a successful edit)
+  - "Comment added." and "Comment deleted." (v1.4)
   - "This feed was deleted" (v1.2, edit target no longer exists)
   - Load and refresh errors.
 - **Semantics.** `lang="en"`. One `<h1>` per page and `<h2>` for day headings. Lists use `<ul>`/`<li>`, times use `<time datetime="…">`, and every control is a real `<button>` or `<a>`.
-- **Keyboard.** Everything works with Tab, Enter and Space, and the focus ring is always visible (3 px `--accent` outline, 2 px offset). Escape closes a delete confirmation. After a delete, focus moves to the next row, or to the section heading if there is no next row.
+- **Keyboard.** Everything works with Tab, Enter and Space, and the focus ring is always visible (3 px `--accent` outline, 2 px offset). Escape closes a delete confirmation (and, v1.4, backs out of a comment thread or a comment's delete confirm, §3.6c). After a delete, focus moves to the next row, or to the section heading if there is no next row.
 - **Zoom and text size.** Never set `maximum-scale` or `user-scalable=no`. At 200% text size the layout wraps without clipping or horizontal scrolling.
 - **Reduced motion.** Every transition and shrinking bar is off, while state changes still happen instantly.
 

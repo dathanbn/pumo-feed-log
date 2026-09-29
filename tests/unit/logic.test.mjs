@@ -25,6 +25,9 @@ import {
   petSlugFromLocation,
   pathForPet,
   computeEditedTimestamp,
+  sanitizeComment,
+  commentsAriaLabel,
+  deleteAriaLabel,
 } from '../../frontend/js/logic.js';
 
 import {
@@ -34,6 +37,7 @@ import {
   HEATMAP_WEEKS,
   DEFAULT_PET_SLUG,
   EDIT_FUTURE_GRACE_MS,
+  COMMENT_MAX_LENGTH,
 } from '../../frontend/js/constants.js';
 
 // ---------------------------------------------------------------------------------------------
@@ -723,5 +727,86 @@ describe('computeEditedTimestamp (v1.2, contract.md §7.11)', () => {
     assert.equal(edited.getDate(), 1);
     assert.equal(edited.getHours(), 4);
     assert.equal(edited.getMinutes(), 30);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+describe('sanitizeComment (v1.4, contract.md §7.12)', () => {
+  test('COMMENT_MAX_LENGTH is 280 (mirrors the DB check)', () => {
+    assert.equal(COMMENT_MAX_LENGTH, 280);
+  });
+
+  test('trims leading/trailing whitespace', () => {
+    assert.equal(sanitizeComment('  ate half  '), 'ate half');
+  });
+
+  test('collapses internal runs of whitespace, newlines and tabs included, to one space', () => {
+    assert.equal(sanitizeComment('he lied,   I already\n\nfed him'), 'he lied, I already fed him');
+    assert.equal(sanitizeComment('a\t\r\n b'), 'a b');
+  });
+
+  test('empty, whitespace-only, null and undefined become null', () => {
+    assert.equal(sanitizeComment(''), null);
+    assert.equal(sanitizeComment(' \n\t '), null);
+    assert.equal(sanitizeComment(null), null);
+    assert.equal(sanitizeComment(undefined), null);
+  });
+
+  test(`cuts to COMMENT_MAX_LENGTH (${COMMENT_MAX_LENGTH}) characters`, () => {
+    const long = 'x'.repeat(COMMENT_MAX_LENGTH + 50);
+    assert.equal(sanitizeComment(long).length, COMMENT_MAX_LENGTH);
+    assert.equal(sanitizeComment('y'.repeat(COMMENT_MAX_LENGTH)).length, COMMENT_MAX_LENGTH);
+  });
+
+  test('trims and collapses BEFORE cutting, so padding does not eat the budget', () => {
+    const input = `   ${'a'.repeat(COMMENT_MAX_LENGTH)}   `;
+    assert.equal(sanitizeComment(input), 'a'.repeat(COMMENT_MAX_LENGTH));
+  });
+
+  test('never ends on half a surrogate pair (the cut is emoji-safe)', () => {
+    const input = 'a'.repeat(COMMENT_MAX_LENGTH - 1) + '\u{1F63A}'; // last emoji straddles the limit
+    const result = sanitizeComment(input);
+    assert.equal(result, 'a'.repeat(COMMENT_MAX_LENGTH - 1));
+    assert.doesNotMatch(result, /[\uD800-\uDBFF]$/);
+  });
+
+  test('HTML-looking input is kept as literal text, not stripped or escaped', () => {
+    assert.equal(sanitizeComment('<b>hi</b>'), '<b>hi</b>');
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+describe('commentsAriaLabel (v1.4, design.md §7)', () => {
+  // Same fixed "now" and feed as the deleteAriaLabel-style labels: a same-feed-day feed reads
+  // "Today, <time>", exactly what deleteAriaLabel embeds.
+  const now = new Date(2026, 8, 16, 20, 0, 0, 0);
+  const feed = { created_at: new Date(2026, 8, 16, 7, 42, 0, 0).toISOString(), logged_by: 'Sam' };
+
+  test('no comments: invites adding one', () => {
+    assert.equal(commentsAriaLabel(feed, now, 0), `Add a comment to feed from ${formatFeedLabel(feed, now)}`);
+    assert.match(commentsAriaLabel(feed, now, 0), /^Add a comment to feed from Today, /);
+  });
+
+  test('one comment is singular', () => {
+    assert.equal(commentsAriaLabel(feed, now, 1), `Comments on feed from ${formatFeedLabel(feed, now)}, 1 comment`);
+  });
+
+  test('several comments state the count', () => {
+    assert.equal(commentsAriaLabel(feed, now, 2), `Comments on feed from ${formatFeedLabel(feed, now)}, 2 comments`);
+  });
+
+  test('uses the same day-and-time wording as deleteAriaLabel (yesterday and older too)', () => {
+    const yesterday = { created_at: new Date(2026, 8, 15, 21, 55, 0, 0).toISOString(), logged_by: null };
+    const older = { created_at: new Date(2026, 8, 10, 6, 30, 0, 0).toISOString(), logged_by: null };
+    for (const f of [feed, yesterday, older]) {
+      const label = formatFeedLabel(f, now);
+      assert.ok(deleteAriaLabel(f, now).includes(label));
+      assert.ok(commentsAriaLabel(f, now, 3).includes(label));
+    }
+    assert.match(commentsAriaLabel(yesterday, now, 3), /^Comments on feed from Yesterday, .+, 3 comments$/);
+  });
+
+  test('a missing/undefined count is treated as zero', () => {
+    assert.match(commentsAriaLabel(feed, now, undefined), /^Add a comment to feed from /);
   });
 });

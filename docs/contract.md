@@ -8,6 +8,8 @@ Everything in the app depends on this one interface: **the `public.pets` and `pu
 
 **v1.3 change note:** a polish pass, no schema change. `feedsToCsv` (§7.9) now emits rows newest-first instead of re-sorting oldest-first. The CSV button drops its visible label (icon-only) and sits inline with the heatmap legend rather than alone (design.md §4.1/§4.2 — UI only). Zuumi's and Banh Mi's photo assets were re-cropped (nose centered, same files/paths — no `photo_url` change) and the pet-picker avatar's visual size increased slightly (design.md §3.1 — UI only).
 
+**v1.4 change note:** feeds can now carry a short comment thread (household banter: "ate half", "he lied, I already fed him"). New table `public.feed_comments` (§1, §2), additive only — nothing about `pets` or `feeds` changes. Anyone can add a comment and anyone can soft-delete one; comment text is never editable (§3). The home and history feed GETs now **embed** each feed's live comments in the same request (§6.A, §6.E), and two new operations join `api.js`: `addComment` (§6.I) and `softDeleteComment` (§6.J). New pure rule and constant: `sanitizeComment` / `COMMENT_MAX_LENGTH` (§7.1, §7.12). UI: a Comments button and inline thread on every feed row (design.md §3.6c).
+
 ## 1. The tables
 
 ### `public.pets`
@@ -33,9 +35,22 @@ The client never inserts, updates or deletes pets. The 3 rows are seeded once by
 
 `pet_id` is `not null` on the live schema. The migration gets there in two steps (add nullable → backfill → add the not-null constraint) so it's safe to run against the populated v1 table without breaking existing rows.
 
+### `public.feed_comments` (v1.4)
+| Column | Type | Null | Default | Who writes it | Meaning |
+|---|---|---|---|---|---|
+| `id` | `uuid` | no (PK) | `gen_random_uuid()` | The phone generates it (`newFeedId()`, same as §6.C) so a retry is safe. The default is a safety net. | Comment identity, and what makes retries safe |
+| `feed_id` | `uuid` | no (FK → `feeds.id`) | — | The phone, on insert only | Which feed this comment is on |
+| `body` | `text` | no | — | The phone, on insert only | 1 to 280 characters after trimming (`char_length(btrim(body)) between 1 and 280`). Never editable. |
+| `author` | `text` | yes | `null` | The phone, on insert only | Display name from that phone's localStorage, or `null` ("Someone"). At most 20 characters. |
+| `created_at` | `timestamptz` | no | `now()` | The server, at insert. Never sent by the client, never updatable. | When the comment was posted |
+| `deleted_at` | `timestamptz` | yes | `null` | The phone, on delete | `null` means a live comment. Non-null means soft-deleted. |
+
+Comments are append-only from the client: there is no edit and no hard delete. A comment on a feed that is itself later soft-deleted simply stops being shown with it (feeds are only ever fetched live, §6.A/§6.E); the comment row is left alone.
+
+
 ## 2. Exact setup SQL (also `backend/schema.sql`, and identical to architecture.md §7 step 2)
 
-This is the **complete, current** schema — safe to run on a fresh database, and safe to re-run against the live v1 database to migrate it (the `pets`/`feeds` creates are `if not exists`, the `pet_id` add is guarded, and the backfill only touches rows that still have `pet_id is null`).
+This is the **complete, current** schema — safe to run on a fresh database, and safe to re-run against the live v1 database to migrate it (the `pets`/`feeds` creates are `if not exists`, the `pet_id` add is guarded, and the backfill only touches rows that still have `pet_id is null`). v1.4's `feed_comments` block at the bottom is purely additive and equally re-runnable.
 
 ```sql
 -- Pumo Feed Log: complete database setup (Supabase / Postgres). Safe to re-run.
@@ -130,6 +145,39 @@ create policy feeds_anon_update on public.feeds for update to anon using (true) 
 -- Deliberately no DELETE policy.
 
 create index if not exists feeds_pet_id_created_at_idx on public.feeds (pet_id, created_at desc);
+
+-- ---- feed_comments (v1.4) ------------------------------------------------------
+-- Short comment threads on a feed. Additive only; nothing above changes.
+create table if not exists public.feed_comments (
+  id          uuid        primary key default gen_random_uuid(),
+  feed_id     uuid        not null references public.feeds(id),
+  body        text        not null check (char_length(btrim(body)) between 1 and 280),
+  author      text        null check (author is null or char_length(author) <= 20),
+  created_at  timestamptz not null default now(),
+  deleted_at  timestamptz null
+);
+
+comment on table public.feed_comments is
+  'Pumo Feed Log (v1.4). Comments on a feed. Append-only from the client; soft delete only (deleted_at not null means deleted).';
+
+alter table public.feed_comments enable row level security;
+revoke all on table public.feed_comments from anon, authenticated;
+grant usage on schema public to anon;
+grant select on table public.feed_comments to anon;
+grant insert (id, feed_id, body, author) on table public.feed_comments to anon; -- created_at is always the server's now()
+grant update (deleted_at) on table public.feed_comments to anon;                -- soft delete only; body/author never editable
+-- Deliberately no DELETE grant.
+
+drop policy if exists feed_comments_anon_select on public.feed_comments;
+create policy feed_comments_anon_select on public.feed_comments for select to anon using (true);
+
+drop policy if exists feed_comments_anon_insert on public.feed_comments;
+create policy feed_comments_anon_insert on public.feed_comments for insert to anon with check (true);
+
+drop policy if exists feed_comments_anon_update on public.feed_comments;
+create policy feed_comments_anon_update on public.feed_comments for update to anon using (true) with check (true);
+
+create index if not exists feed_comments_feed_id_created_at_idx on public.feed_comments (feed_id, created_at);
 ```
 
 ## 3. What the anon role (publishable key) can and cannot do
@@ -146,6 +194,13 @@ create index if not exists feeds_pet_id_created_at_idx on public.feeds (pet_id, 
 | Update `id`, `pet_id` or `logged_by` on `feeds` | **No** (401/403, `42501`) | Column grant |
 | Insert, update or delete on `pets` | **No** (401/403, `42501`) | No grant and no policy — the pet list is fixed |
 | `DELETE` on `feeds` | **No** (401/403, `42501`) | No grant and no policy |
+| Read any row in `feed_comments`, including soft-deleted ones (v1.4) | Yes | `grant select` plus the select policy. The app filters out deleted rows itself (the embed's `feed_comments.deleted_at=is.null`, §6.A). |
+| Insert a comment with `id`, `feed_id`, `body` and/or `author` (v1.4) | Yes | Column grant plus the insert policy |
+| Insert a comment that sets `created_at` or `deleted_at` (v1.4) | **No** (401/403, `42501`) | Column grant |
+| Insert a comment whose `body` is empty/whitespace or over 280 characters, or whose `author` is over 20 (v1.4) | **No** (400/409, `23514`) | Check constraints |
+| Update `deleted_at` on a comment (set or clear) (v1.4) | Yes | Column grant plus the update policy |
+| Update `body`, `author`, `feed_id`, `created_at` or `id` on a comment (v1.4) | **No** (401/403, `42501`) | Column grant. Comment text is never editable. |
+| `DELETE` on `feed_comments` (v1.4) | **No** (401/403, `42501`) | No grant and no policy |
 
 ## 4. Connection
 
@@ -186,13 +241,27 @@ Per-pet photo URLs now live on the `pets` row (`photo_url`), not in `config.js` 
   "deleted_at": null
 }
 ```
+```json
+{
+  "id": "5f0c3a7e-2b1d-4c1e-9a4f-7d2e8b6c1a90",
+  "pet_id": "b6a1f2c0-1111-4a2b-8c3d-9e0f1a2b3c4d",
+  "created_at": "2026-09-16T14:42:07.318912+00:00",
+  "logged_by": "Sam",
+  "comments": [
+    { "id": "c0ffee00-0000-4a1b-8c2d-000000000001", "feed_id": "5f0c3a7e-2b1d-4c1e-9a4f-7d2e8b6c1a90", "body": "ate half", "author": "Sam", "created_at": "2026-09-16T14:48:31.120004+00:00" }
+  ]
+}
+```
+(A feed as `getHomeData`/`getHistoryPage` return it since v1.4: the embedded `comments`, oldest first.)
 The JS types used throughout the app:
 `Pet = { id: string, slug: string, name: string, species: 'cat' | 'dog', sort_order: number, photo_url: string | null }`
-`Feed = { id: string, pet_id: string, created_at: string, logged_by: string | null, deleted_at?: string | null }`
+`Feed = { id: string, pet_id: string, created_at: string, logged_by: string | null, deleted_at?: string | null, comments?: Comment[] }`
+`Comment = { id: string, feed_id: string, body: string, author: string | null, created_at: string, deleted_at?: string | null }`
+**`comments` is optional on purpose (v1.4):** every feed that comes back from `getHomeData`/`getHistoryPage` has it (`[]` when there are none), but a feed built client-side (`logFeed`'s return, `updateFeedTime`'s return) does not. Every consumer treats a missing `comments` as `[]`.
 
 ## 6. Operations
 
-`api.js` exports exactly these eight functions. Every one of them either resolves with the shape shown or throws an `ApiError` (§8). Every operation below except G is **scoped to one `petId`** — there is no "all pets" query anywhere in the live UI (CSV export in §6.F.2 is the one deliberate exception, and it's client-side pagination over the same per-pet endpoint, not a new query shape).
+`api.js` exports exactly these ten functions. Every one of them either resolves with the shape shown or throws an `ApiError` (§8). Every operation below except G is **scoped to one `petId`** — there is no "all pets" query anywhere in the live UI (CSV export in §6.F.2 is the one deliberate exception, and it's client-side pagination over the same per-pet endpoint, not a new query shape).
 
 ### G. Get the pet list: `getPets()`
 ```
@@ -203,16 +272,21 @@ Response `200`: an array of all `Pet` rows (always 3+, never empty once migrated
 ### A. Get last 3 feeds + B. get today's count (together: `getHomeData(now: Date, petId: string)`)
 Both requests run in parallel, and both must succeed.
 
-**A. Last 3 feeds for this pet**
+**A. Last 3 feeds for this pet** (v1.4: with each feed's live comments embedded)
 ```
-GET {SUPABASE_URL}/rest/v1/feeds?select=id,pet_id,created_at,logged_by&pet_id=eq.{petId}&deleted_at=is.null&order=created_at.desc&limit=3
+GET {SUPABASE_URL}/rest/v1/feeds?select=id,pet_id,created_at,logged_by,comments:feed_comments(id,feed_id,body,author,created_at)&pet_id=eq.{petId}&deleted_at=is.null&order=created_at.desc&limit=3&feed_comments.deleted_at=is.null&feed_comments.order=created_at.asc
 ```
+- `comments:feed_comments(…)` is PostgREST resource embedding (the FK `feed_comments.feed_id → feeds.id`); `comments:` is only the response key. One request, no per-feed comment calls.
+- The last two params filter and order the **embedded** rows, not the feeds: soft-deleted comments are left out and each feed's comments come back oldest first. They are keyed by the embedded table's name (`feed_comments`), which PostgREST matches (it also accepts the alias `comments`). A feed with no live comments gets `"comments": []`.
+- The parent filters (`deleted_at=is.null`, `pet_id`) stay unprefixed and still apply to `feeds`.
+
 Response `200`:
 ```json
 [
-  { "id": "5f0c3a7e-2b1d-4c1e-9a4f-7d2e8b6c1a90", "pet_id": "b6a1f2c0-1111-4a2b-8c3d-9e0f1a2b3c4d", "created_at": "2026-09-16T14:42:07.318912+00:00", "logged_by": "Sam" },
-  { "id": "a1d2e3f4-0000-4b5c-8d9e-112233445566", "pet_id": "b6a1f2c0-1111-4a2b-8c3d-9e0f1a2b3c4d", "created_at": "2026-09-16T10:10:51.004211+00:00", "logged_by": null },
-  { "id": "0b9c8d7e-6f5a-4b3c-9d2e-1f0a9b8c7d6e", "pet_id": "b6a1f2c0-1111-4a2b-8c3d-9e0f1a2b3c4d", "created_at": "2026-09-16T04:55:13.771020+00:00", "logged_by": "Alex" }
+  { "id": "5f0c3a7e-2b1d-4c1e-9a4f-7d2e8b6c1a90", "pet_id": "b6a1f2c0-1111-4a2b-8c3d-9e0f1a2b3c4d", "created_at": "2026-09-16T14:42:07.318912+00:00", "logged_by": "Sam",
+    "comments": [ { "id": "c0ffee00-0000-4a1b-8c2d-000000000001", "feed_id": "5f0c3a7e-2b1d-4c1e-9a4f-7d2e8b6c1a90", "body": "ate half", "author": "Sam", "created_at": "2026-09-16T14:48:31.120004+00:00" } ] },
+  { "id": "a1d2e3f4-0000-4b5c-8d9e-112233445566", "pet_id": "b6a1f2c0-1111-4a2b-8c3d-9e0f1a2b3c4d", "created_at": "2026-09-16T10:10:51.004211+00:00", "logged_by": null, "comments": [] },
+  { "id": "0b9c8d7e-6f5a-4b3c-9d2e-1f0a9b8c7d6e", "pet_id": "b6a1f2c0-1111-4a2b-8c3d-9e0f1a2b3c4d", "created_at": "2026-09-16T04:55:13.771020+00:00", "logged_by": "Alex", "comments": [] }
 ]
 ```
 It returns 0–3 items, newest first. `[]` means there are no feeds yet for this pet.
@@ -222,11 +296,11 @@ It returns 0–3 items, newest first. `[]` means there are no feeds yet for this
 ```
 GET {SUPABASE_URL}/rest/v1/feeds?select=id&pet_id=eq.{petId}&deleted_at=is.null&created_at=gte.2026-09-16T10%3A00%3A00.000Z
 ```
-Response `200`: `[{ "id": "…" }, { "id": "…" }, { "id": "…" }]`. `todayCount` is the array's length.
+Response `200`: `[{ "id": "…" }, { "id": "…" }, { "id": "…" }]`. `todayCount` is the array's length. (Unchanged by v1.4: this query never embeds comments.)
 
 **`getHomeData` resolves to:**
 ```json
-{ "recent": [ /* ≤3 Feed, newest first */ ], "todayCount": 3, "loadedAt": 1789569727318 }
+{ "recent": [ /* ≤3 Feed (each with `comments`), newest first */ ], "todayCount": 3, "loadedAt": 1789569727318 }
 ```
 `loadedAt` is `Date.now()` when both responses have arrived.
 
@@ -279,22 +353,56 @@ Prefer: return=representation
 - `newIso` always comes from `computeEditedTimestamp` (§7.11), never a raw, unvalidated input value.
 - The app never lets someone edit `pet_id` or `logged_by` — only the timestamp. There is no server-side way to move a feed to a different pet or attribute it to a different feeder; that's still delete-and-relog.
 
+### I. Add a comment: `addComment({ id, feedId, body, author })` (v1.4)
+The phone generates `id` once per post attempt with `newFeedId()` (it is just a v4 UUID) and `body` is already `sanitizeComment`-ed (§7.12). A retry of the same attempt **reuses the same id**, exactly like §6.C.
+```
+POST {SUPABASE_URL}/rest/v1/feed_comments
+apikey: {key}
+Content-Type: application/json
+Prefer: return=representation
+
+{"id":"c0ffee00-0000-4a1b-8c2d-000000000001","feed_id":"5f0c3a7e-2b1d-4c1e-9a4f-7d2e8b6c1a90","body":"ate half","author":"Sam"}
+```
+- `author` is `null` when the phone has no name. **Never send `created_at` or `deleted_at`** (the server's `now()` is the comment's time).
+- **`201`:** `[ { "id": "c0ff…", "feed_id": "5f0c…", "body": "ate half", "author": "Sam", "created_at": "2026-09-16T14:48:31.120004+00:00", "deleted_at": null } ]`. Resolve with the first element.
+- **`409` with body `{"code":"23505", …}`:** this id already exists, meaning an earlier try reached the database but its response was lost. Treat it as **success**. Fetch the row and resolve with it:
+  ```
+  GET {SUPABASE_URL}/rest/v1/feed_comments?select=id,feed_id,body,author,created_at,deleted_at&id=eq.c0ffee00-0000-4a1b-8c2d-000000000001
+  ```
+- Anything else (including a `23503` FK violation for a feed that no longer exists, or a `23514` check failure): throw an `ApiError`.
+
+### J. Soft-delete a comment: `softDeleteComment(id)` (v1.4)
+Same idempotent, id-only shape as §6.D.
+```
+PATCH {SUPABASE_URL}/rest/v1/feed_comments?id=eq.c0ffee00-0000-4a1b-8c2d-000000000001&deleted_at=is.null
+apikey: {key}
+Content-Type: application/json
+Prefer: return=representation
+
+{"deleted_at":"2026-09-16T14:50:02.004Z"}
+```
+- **`200` with `[ {row with deleted_at set} ]`:** deleted now. Resolve `{ alreadyDeleted: false }`.
+- **`200` with `[]`:** already deleted (perhaps from another phone), or the id doesn't exist. Resolve `{ alreadyDeleted: true }`. The UI treats both outcomes as success and removes the comment locally.
+- Only `deleted_at` is ever sent. The app never uses the HTTP `DELETE` method here either.
+- Neither §6.I nor §6.J triggers a list refetch: the row that owns the thread updates its own local comments (design.md §3.6c).
+
 ### E. History page: `getHistoryPage({ petId, before })`
 First page:
 ```
-GET {SUPABASE_URL}/rest/v1/feeds?select=id,pet_id,created_at,logged_by&pet_id=eq.{petId}&deleted_at=is.null&order=created_at.desc&limit=100
+GET {SUPABASE_URL}/rest/v1/feeds?select=id,pet_id,created_at,logged_by,comments:feed_comments(id,feed_id,body,author,created_at)&pet_id=eq.{petId}&deleted_at=is.null&order=created_at.desc&limit=100&feed_comments.deleted_at=is.null&feed_comments.order=created_at.asc
 ```
 Next page. `before` is the `created_at` of the oldest feed loaded so far, encoded:
 ```
-GET {SUPABASE_URL}/rest/v1/feeds?select=id,pet_id,created_at,logged_by&pet_id=eq.{petId}&deleted_at=is.null&order=created_at.desc&limit=100&created_at=lt.2026-06-02T08%3A14%3A09.120044%2B00%3A00
+GET {SUPABASE_URL}/rest/v1/feeds?select=id,pet_id,created_at,logged_by,comments:feed_comments(id,feed_id,body,author,created_at)&pet_id=eq.{petId}&deleted_at=is.null&order=created_at.desc&limit=100&created_at=lt.2026-06-02T08%3A14%3A09.120044%2B00%3A00&feed_comments.deleted_at=is.null&feed_comments.order=created_at.asc
 ```
-Resolves to `{ "feeds": [ /* Feed, newest first */ ], "hasMore": true }`, where `hasMore` is `feeds.length === HISTORY_PAGE_SIZE`.
+(v1.4: the embed and its two `feed_comments.*` params are exactly §6.A's. The unprefixed `created_at=lt.…` cursor still applies to `feeds` only.)
+Resolves to `{ "feeds": [ /* Feed (each with `comments`), newest first */ ], "hasMore": true }`, where `hasMore` is `feeds.length === HISTORY_PAGE_SIZE`.
 
 ### F. History-related additions
 
 **F.1 Heatmap data.** The heatmap (design.md §4.1) reads from the *same already-loaded* history pages — `getHistoryPage` is already ordered newest-first and the heatmap only needs `HEATMAP_WEEKS` (§7.1) weeks back, which is well within one 100-row page in normal household use. No new endpoint: `buildHeatmap` (§7.9) is a pure function over feeds already in memory. If `hasMore` is true and the oldest loaded feed is still inside the heatmap's date range, history.js fetches one additional page before building the heatmap, exactly like any other "need more data" case — it does not special-case the heatmap's network access.
 
-**F.2 CSV export: `getAllFeedsForExport(petId)`.** Pages through `getHistoryPage` (§6.E) with the same `petId`, following `hasMore` until it's false, and concatenates every page into one newest-first array. This is the one place the app deliberately fetches beyond `HISTORY_PAGE_SIZE` — see design.md §4.2 for why (a full backup export, not a paginated view). Resolves to `Feed[]`. On any page failing, throw the same `ApiError` that page's fetch threw; partial results are discarded (an incomplete CSV would be worse than a clear retry).
+**F.2 CSV export: `getAllFeedsForExport(petId)`.** Pages through `getHistoryPage` (§6.E) with the same `petId`, following `hasMore` until it's false, and concatenates every page into one newest-first array. This is the one place the app deliberately fetches beyond `HISTORY_PAGE_SIZE` — see design.md §4.2 for why (a full backup export, not a paginated view). Resolves to `Feed[]` (v1.4: the pages carry their embedded comments too, which `feedsToCsv` ignores — it only reads `created_at` and `logged_by`, so the CSV is unchanged). On any page failing, throw the same `ApiError` that page's fetch threw; partial results are discarded (an incomplete CSV would be worse than a clear retry).
 
 ### Calls that must fail (QA and preflight only; the app never makes them)
 | Call | Expected |
@@ -304,6 +412,10 @@ Resolves to `{ "feeds": [ /* Feed, newest first */ ], "hasMore": true }`, where 
 | `PATCH /rest/v1/feeds?id=eq.{id}` body `{"pet_id":"{a different real pet id}"}` | 401 or 403, `code: "42501"` — which pet a feed belongs to is never editable |
 | `PATCH /rest/v1/feeds?id=eq.{id}` body `{"logged_by":"QA-test"}` | 401 or 403, `code: "42501"` — who fed them is never editable after the fact |
 | `PATCH /rest/v1/feeds?id=eq.{id}` body `{"created_at":"{now + 1 day, ISO}"}` | 400 or 409, `code: "23514"` (the `feeds_created_at_not_future` check) — **this one now differs from v1.1**: a *past* `created_at` on this same call succeeds (§6.H); only a future one is rejected |
+| `DELETE {SUPABASE_URL}/rest/v1/feed_comments?id=eq.{id}` | 401 or 403, `code: "42501"`, and the row still exists (v1.4) |
+| `POST /rest/v1/feed_comments` body `{"feed_id":"{a real feed id}","body":"QA-test","created_at":"2020-01-01T00:00:00Z"}` | 401 or 403, `code: "42501"` (v1.4) |
+| `PATCH /rest/v1/feed_comments?id=eq.{id}` body `{"body":"edited"}` | 401 or 403, `code: "42501"` — comment text is never editable (v1.4) |
+| `POST /rest/v1/feed_comments` body `{"feed_id":"{a real feed id}","body":"   "}` or a 281-character `body` | 400 or 409, `code: "23514"` (v1.4) |
 | `POST /rest/v1/pets` body `{"slug":"test","name":"Test","species":"cat","sort_order":9}` | 401 or 403, `code: "42501"` — the pet list is read-only from the client |
 
 ## 7. Shared constants and rules
@@ -329,6 +441,7 @@ export const PAUSED_HINT_AFTER_FAILURES = 2;
 export const HEATMAP_WEEKS = 5;                         // weeks of calendar shown, including the current partial week
 export const DEFAULT_PET_SLUG = 'pumo';                 // home pet when the URL names no pet, or names an unknown one
 export const EDIT_FUTURE_GRACE_MS = 5 * 60 * 1000;      // v1.2: matches the DB's feeds_created_at_not_future check exactly
+export const COMMENT_MAX_LENGTH = 280;                  // v1.4: matches the DB's feed_comments body check (1..280 chars after trim)
 export const STORAGE_KEYS = Object.freeze({
   loggerName: 'pumo.loggerName',
   namePromptDone: 'pumo.namePromptDone', // '1' after Save or Skip
@@ -464,6 +577,20 @@ computeEditedTimestamp(originalIso, timeValue, now):
 - `unchanged: true` means Save can skip the network call entirely and just close the editor — no PATCH needed for a no-op edit.
 - Note the boundary here is the **now/future check**, not the 3 AM feed-day boundary: editing a feed's time can deliberately move it across a feed day (e.g. 11:58 PM → 12:15 AM shifts it into the *next* feed day if that's also before 3 AM the *following* morning — no, more precisely: since the date field never changes, the only way an edit changes which feed day a row falls in is by crossing the 3 AM line within that same fixed calendar date, e.g. 2:50 AM → 3:10 AM on the same date moves it from the previous feed day into that date's own feed day). This is intentional and needs no special handling — `feedDayKey`, the counter, the day-grouped headings and the heatmap all derive live from `created_at` on every render, exactly as they already do after any delete or undo (architecture.md §4).
 
+### 7.12 Comments: `sanitizeComment(input)` (v1.4)
+Pure function, no DOM, no network. Same shape as `sanitizeName` (§7.7), with the longer limit and newlines folded in:
+```
+sanitizeComment(input):
+  if input == null: return null
+  s = String(input).trim().replace(/\s+/g, ' ')     // every whitespace run, newlines and tabs included, becomes one space
+  s = s.slice(0, COMMENT_MAX_LENGTH)                  // 280; if that leaves a lone high surrogate at the end (half an emoji), drop it
+  return s.length === 0 ? null : s
+```
+- `null` means "nothing to post": the caller skips the network call entirely.
+- The cut counts UTF-16 units, so it can only be *stricter* than the DB's code-point `char_length` check, never looser. The input's own `maxlength` is `COMMENT_MAX_LENGTH` too.
+- Display `author: null` as `Someone`. Always render `body` and `author` with `textContent`.
+- `commentsAriaLabel(feed, now, count)` builds the Comments button's accessible name from the same `formatFeedLabel` wording as `deleteAriaLabel`/`editAriaLabel` (design.md §7).
+
 ## 8. Error cases
 
 `api.js` turns every failure into `ApiError { kind, status?, code?, message }`:
@@ -485,6 +612,9 @@ For `http`, parse the JSON body (`{code, message, details, hint}`) when there is
 | **Network failure on undo or delete** | Undo notice or row in its failed state | Row in its failed state | Retry sends the same PATCH again, which is idempotent |
 | **Network failure on a time edit (v1.2)** | Row in its edit-failed state (design.md §3.6b) | Same | Retry sends the same PATCH again, which is idempotent |
 | **Time edit's target feed was deleted first (v1.2)** | Not an error (`alreadyDeleted: true`, §6.H). Row shows "This feed was deleted." and refreshes. | Same | n/a |
+| **Network failure on posting a comment (v1.4)** | Thread in its post-failed state (design.md §3.6c): "Couldn't post." with Retry/Cancel, typed text kept | Same | Retry sends the same POST with the same id. A 409 `23505` on retry counts as success (§6.I). |
+| **Network failure on deleting a comment (v1.4)** | That comment shows "Couldn't delete." inline with Retry/Cancel | Same | Retry sends the same PATCH again, which is idempotent |
+| **Comment delete returns `[]` (v1.4)** | Not an error (`alreadyDeleted: true`, §6.J). The comment is removed locally. | Same | n/a |
 | **Supabase project paused or unreachable** | Looks like `network`, `timeout` or `http` 5xx. Show the paused hint once `consecutiveFailures >= PAUSED_HINT_AFTER_FAILURES` while online. | Same | Dathan unpauses the project in the dashboard (architecture.md §9). The app recovers on the next retry or focus. |
 | **Setup mistake** (401/403 `42501` on normal calls, or 404 `PGRST205`/`42P01`) | Shown to users as the generic unreachable error. The full body goes to the console. | Same | A build defect: QA marks it FAIL and the fix is re-running §2 |
 | **Soft delete returns `[]`** | Not an error. Refresh. | Same | n/a |

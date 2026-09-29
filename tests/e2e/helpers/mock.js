@@ -21,6 +21,44 @@ const { SUPABASE_URL, PETS, DEFAULT_PET_SLUG } = require('../config');
 
 const FEEDS_GLOB = `${SUPABASE_URL}/rest/v1/feeds**`;
 const PETS_GLOB = `${SUPABASE_URL}/rest/v1/pets**`;
+// v1.4: comments live in their own table. `feeds**` above deliberately does NOT match this
+// (the path segment is `feed_comments`, not `feeds...`), so comment writes need their own route.
+const COMMENTS_GLOB = `${SUPABASE_URL}/rest/v1/feed_comments**`;
+
+// v1.4 (contract.md §6.A/§6.E): the home/history feed GETs now select the live comments in the
+// same request: `select=id,pet_id,created_at,logged_by,comments:feed_comments(id,feed_id,body,author,created_at)`
+// plus `feed_comments.deleted_at=is.null` and `feed_comments.order=created_at.asc`. The bare
+// pre-v1.4 selects still match too, so a build that forgot the embed shows up as a MISSING BADGE
+// (asserted in specs/22-comments.spec.js, which also asserts the exact query string) rather than
+// as every mocked spec silently hanging on an unmatched route.
+const FEED_LIST_SELECTS = new Set([
+  'id,pet_id,created_at,logged_by',
+  'id,created_at,logged_by',
+  'id,pet_id,created_at,logged_by,comments:feed_comments(id,feed_id,body,author,created_at)',
+]);
+
+/** True for any of the feed-list `select` shapes above (whitespace already stripped by the caller). */
+function isFeedListSelect(selectNorm) {
+  return FEED_LIST_SELECTS.has(selectNorm);
+}
+
+/** What the real embedded select returns: every feed carries a `comments` array (`[]` if it
+ *  has none). Fixtures that already set `comments` keep it. */
+function withComments(feeds) {
+  return (feeds || []).map((f) => ({ ...f, comments: f.comments || [] }));
+}
+
+/** Builds a Comment-shaped object (contract.md §5 shape, as the embed returns it). `agoMs`
+ *  is relative to real now, like fakeFeed's. */
+function fakeComment({ id, feedId, body = 'ate half', author = 'Sam', agoMs = 0 } = {}) {
+  return {
+    id: id || `00000000-0000-4000-a000-${String(Math.floor(Math.random() * 1e12)).padStart(12, '0')}`,
+    feed_id: feedId,
+    body,
+    author,
+    created_at: new Date(Date.now() - agoMs).toISOString(),
+  };
+}
 
 // v1.1: a fixed set of synthetic (but stable, well-formed) pet ids for mocked tests that need
 // something for `fakeFeed`'s `pet_id` or `mockPets`' rows to point at, without ever hitting
@@ -119,11 +157,11 @@ async function mockHomeDataDynamic(page, stateProvider) {
     // (v1 shape `id,created_at,logged_by` also matched, in case a build hasn't added pet_id
     // to the select list yet — that omission is itself worth flagging as a defect, not
     // something this mock should silently paper over by refusing to match at all.)
-    if ((selectNorm === 'id,pet_id,created_at,logged_by' || selectNorm === 'id,created_at,logged_by') && limit === '3') {
+    if (isFeedListSelect(selectNorm) && limit === '3') {
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify(recent.slice(0, 3)),
+        body: JSON.stringify(withComments(recent.slice(0, 3))),
       });
     }
     // Today's count: select=id ... created_at=gte....  (no limit param)
@@ -171,12 +209,12 @@ async function mockHistoryPages(page, pages = [[]], { pets, delayMs = 0 } = {}) 
     const select = u.searchParams.get('select') || '';
     const selectNorm = select.replace(/\s/g, '');
     const limit = u.searchParams.get('limit');
-    if ((selectNorm === 'id,pet_id,created_at,logged_by' || selectNorm === 'id,created_at,logged_by') && limit === '100') {
+    if (isFeedListSelect(selectNorm) && limit === '100') {
       if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
       const hasBefore = u.searchParams.has('created_at'); // only the "older" cursor sets this
       cursorIndex = hasBefore ? cursorIndex + 1 : 0;
       const feeds = pages[Math.min(cursorIndex, pages.length - 1)] || [];
-      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(feeds) });
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(withComments(feeds)) });
     }
     return route.continue();
   });
@@ -218,11 +256,11 @@ async function mockHomeDataPerPet(page, dataBySlug = {}, { pets } = {}) {
     const slug = idMatch ? slugById.get(idMatch[1]) : undefined;
     const state = (slug && dataBySlug[slug]) || { recent: [], todayCount: 0 };
 
-    if ((selectNorm === 'id,pet_id,created_at,logged_by' || selectNorm === 'id,created_at,logged_by') && limit === '3') {
+    if (isFeedListSelect(selectNorm) && limit === '3') {
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify((state.recent || []).slice(0, 3)),
+        body: JSON.stringify(withComments((state.recent || []).slice(0, 3))),
       });
     }
     if (select === 'id' && u.searchParams.has('created_at') && !limit) {
@@ -255,10 +293,10 @@ async function mockHistoryFirstPageDynamic(page, stateProvider, { pets } = {}) {
     const select = u.searchParams.get('select') || '';
     const selectNorm = select.replace(/\s/g, '');
     const limit = u.searchParams.get('limit');
-    if ((selectNorm === 'id,pet_id,created_at,logged_by' || selectNorm === 'id,created_at,logged_by') && limit === '100') {
+    if (isFeedListSelect(selectNorm) && limit === '100') {
       const hasBefore = u.searchParams.has('created_at');
       const feeds = hasBefore ? [] : stateProvider() || [];
-      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(feeds) });
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(withComments(feeds)) });
     }
     return route.continue();
   });
@@ -416,8 +454,8 @@ async function mockHomeDataPerPetAndWrites(page, dataBySlug = {}, { pets } = {})
       const idMatch = petIdParam.match(/^eq\.(.+)$/);
       const slug = idMatch ? slugById.get(idMatch[1]) : undefined;
       const state = stateFor(slug || '__unknown__');
-      if ((selectNorm === 'id,pet_id,created_at,logged_by' || selectNorm === 'id,created_at,logged_by') && limit === '3') {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(state.recent.slice(0, 3)) });
+      if (isFeedListSelect(selectNorm) && limit === '3') {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(withComments(state.recent.slice(0, 3))) });
       }
       if (select === 'id' && u.searchParams.has('created_at') && !limit) {
         const arr = Array.from({ length: state.todayCount }, (_, i) => ({ id: `mock-count-${slug}-${i}` }));
@@ -519,8 +557,8 @@ async function mockHomeDataAndWrites(
       const selectNorm = select.replace(/\s/g, '');
       const limit = u.searchParams.get('limit');
       const visibleRecent = state.recent.filter((f) => !goneIds.has(f.id));
-      if ((selectNorm === 'id,pet_id,created_at,logged_by' || selectNorm === 'id,created_at,logged_by') && limit === '3') {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(visibleRecent.slice(0, 3)) });
+      if (isFeedListSelect(selectNorm) && limit === '3') {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(withComments(visibleRecent.slice(0, 3))) });
       }
       if (select === 'id' && u.searchParams.has('created_at') && !limit) {
         const arr = Array.from({ length: state.todayCount }, (_, i) => ({ id: `mock-count-${i}` }));
@@ -587,7 +625,8 @@ async function mockHomeDataAndWrites(
           deleted_at: null,
         };
         if (existing) {
-          state.recent = state.recent.map((f) => (f.id === id ? row : f));
+          // v1.4: the stored feed keeps its comments (the real PATCH response is a bare row).
+          state.recent = state.recent.map((f) => (f.id === id ? { ...row, comments: existing.comments || [] } : f));
         }
         return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([row]) });
       }
@@ -640,10 +679,10 @@ async function mockHistoryFirstPageAndWrites(
       const select = u.searchParams.get('select') || '';
       const selectNorm = select.replace(/\s/g, '');
       const limit = u.searchParams.get('limit');
-      if ((selectNorm === 'id,pet_id,created_at,logged_by' || selectNorm === 'id,created_at,logged_by') && limit === '100') {
+      if (isFeedListSelect(selectNorm) && limit === '100') {
         const hasBefore = u.searchParams.has('created_at');
         const body = hasBefore ? [] : state.feeds.filter((f) => !goneIds.has(f.id));
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(withComments(body)) });
       }
       return route.continue();
     }
@@ -676,7 +715,7 @@ async function mockHistoryFirstPageAndWrites(
           deleted_at: null,
         };
         if (existing) {
-          state.feeds = state.feeds.map((f) => (f.id === id ? row : f));
+          state.feeds = state.feeds.map((f) => (f.id === id ? { ...row, comments: existing.comments || [] } : f));
         }
         return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([row]) });
       }
@@ -690,6 +729,116 @@ async function mockHistoryFirstPageAndWrites(
     return route.continue();
   });
   return state;
+}
+
+/**
+ * v1.4: mocks the feed_comments endpoint (contract.md §6.I POST, §6.J PATCH), entirely locally.
+ * Pass the live `state` object a mockHomeDataAndWrites/mockHistoryFirstPageAndWrites call
+ * returned (`state.recent` or `state.feeds`) and every accepted write is applied to that feed's
+ * `comments` INSIDE the handler — so a background refresh that lands after a post/delete sees
+ * the same comments the UI does, the same "mutate at fulfill time" reasoning as
+ * mockHomeDataAndWrites. Every request is recorded on the returned `log` for assertions.
+ *
+ * Options: `postFailFirst` / `deleteFailFirst` abort the first N POSTs / PATCHes (network
+ * failure, Retry path); `postLostResponseFirst` STORES the first POST but aborts the response
+ * (the lost-response case, so a Retry with the same id gets the real 409/23505 -> the api then
+ * GETs the row by id); `alreadyDeletedIds` makes a PATCH for those ids return `[]`;
+ * `postDelayMs` holds POSTs open; `now` (a Date) stamps `created_at` for new comments.
+ * @returns {{log: {posts: object[], patches: object[], gets: string[]}}}
+ */
+async function mockCommentWrites(
+  page,
+  state,
+  { postFailFirst = 0, deleteFailFirst = 0, postLostResponseFirst = false, alreadyDeletedIds = [], postDelayMs = 0, now } = {}
+) {
+  const log = { posts: [], patches: [], gets: [] };
+  const feedsOf = () => state.recent || state.feeds || [];
+  const stored = new Map(); // id -> stored comment (with deleted_at), for the by-id GET
+  let postAttempts = 0;
+  let patchAttempts = 0;
+  let lostOnce = false;
+  await page.route(COMMENTS_GLOB, async (route) => {
+    const req = route.request();
+    const u = new URL(req.url());
+    if (req.method() === 'GET') {
+      log.gets.push(req.url());
+      const idMatch = (u.searchParams.get('id') || '').match(/^eq\.(.+)$/);
+      const row = idMatch ? stored.get(idMatch[1]) : null;
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(row ? [row] : []) });
+    }
+    if (req.method() === 'POST') {
+      let body = {};
+      try {
+        body = JSON.parse(req.postData() || '{}');
+      } catch {
+        /* ignore */
+      }
+      log.posts.push({ url: req.url(), body });
+      if (postDelayMs) await new Promise((r) => setTimeout(r, postDelayMs));
+      if (postAttempts < postFailFirst) {
+        postAttempts += 1;
+        return route.abort('failed');
+      }
+      if (stored.has(body.id)) {
+        return route.fulfill({
+          status: 409,
+          contentType: 'application/json',
+          body: JSON.stringify({ code: '23505', message: 'duplicate key value violates unique constraint' }),
+        });
+      }
+      const row = {
+        id: body.id,
+        feed_id: body.feed_id,
+        body: body.body,
+        author: body.author ?? null,
+        created_at: (now || new Date()).toISOString(),
+        deleted_at: null,
+      };
+      stored.set(row.id, row);
+      const feed = feedsOf().find((f) => f.id === body.feed_id);
+      if (feed) {
+        const { deleted_at, ...visible } = row; // the embed doesn't select deleted_at
+        feed.comments = [...(feed.comments || []), visible];
+      }
+      if (postLostResponseFirst && !lostOnce) {
+        lostOnce = true;
+        return route.abort('failed'); // stored, but the client never sees the 201
+      }
+      return route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify([row]) });
+    }
+    if (req.method() === 'PATCH') {
+      let body = {};
+      try {
+        body = JSON.parse(req.postData() || '{}');
+      } catch {
+        /* ignore */
+      }
+      const idMatch = (u.searchParams.get('id') || '').match(/^eq\.(.+)$/);
+      const id = idMatch ? idMatch[1] : null;
+      log.patches.push({ url: req.url(), body, id });
+      if (patchAttempts < deleteFailFirst) {
+        patchAttempts += 1;
+        return route.abort('failed');
+      }
+      const removeFromFeeds = () => {
+        for (const f of feedsOf()) {
+          if (f.comments) f.comments = f.comments.filter((c) => c.id !== id);
+        }
+      };
+      if (id && alreadyDeletedIds.includes(id)) {
+        removeFromFeeds();
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([]) });
+      }
+      const known = feedsOf().some((f) => (f.comments || []).some((c) => c.id === id)) || stored.has(id);
+      removeFromFeeds();
+      if (!known) return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([]) });
+      const row = { id, deleted_at: body.deleted_at || new Date().toISOString() };
+      if (stored.has(id)) stored.set(id, { ...stored.get(id), deleted_at: row.deleted_at });
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([row]) });
+    }
+    return route.continue();
+  });
+  return { log };
 }
 
 /** Counts requests to the feeds endpoint matching `method` (default POST), for assertions like
@@ -706,6 +855,11 @@ function countFeedRequests(page, method = 'POST') {
 module.exports = {
   FEEDS_GLOB,
   PETS_GLOB,
+  COMMENTS_GLOB,
+  isFeedListSelect,
+  withComments,
+  fakeComment,
+  mockCommentWrites,
   MOCK_PET_IDS,
   mockPetRows,
   mockPets,
